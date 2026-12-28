@@ -7,20 +7,30 @@ import "./atlas.css";
 import "./product.css";
 
 type Page = "创作台" | "稿件库" | "服务状态";
-type Health = { ready: boolean; model: string; image: string; checkpoint: string; parallelism: number; circuits: Record<string, string> };
+type Health = {
+  stream_mode: "live" | "snapshot"; production: boolean; image_origin: "provider" | "local";
+  models?: { simple: string; complex: string; image: string };
+  ready: boolean; model: string; image: string; checkpoint: string; parallelism: number; circuits: Record<string, string> };
 type LibraryPage = { items: Article[]; total: number };
 type Write = (action: Operation, payload: Record<string, unknown>, wait?: boolean) => Promise<void>;
 const pageSize = 12;
 const channelNames: Record<string, string> = { model: "文字模型", image: "配图引擎" };
 const circuitNames: Record<string, string> = { closed: "正常", open: "已熔断", half_open: "半开探测" };
 const pages: [Page, LucideIcon][] = [["创作台", Feather], ["稿件库", Library], ["服务状态", Activity]];
-const suggestions = ["为第一次出行的客户写一篇远行服务包使用指南", "介绍远行服务包的准备流程，按时间顺序写一份清单", "整理客户在出发前最关心的远行服务包问题"];
+type Settings = {
+  product_id: string; product_name: string; product_details: string; image_brief: string;
+  purpose: string; tone: string; count: string; complexity: string;
+};
+const blankSettings: Settings = {
+  product_id: "", product_name: "", product_details: "", image_brief: "",
+  purpose: "guide", tone: "实用", count: "3", complexity: "auto",
+};
 
 /** 根据 health（可选服务状态对象）返回顶栏模式短名，探针未返回时为空字符串，无异常。 */
 function deployment(health?: Health): string {
   if (!health) return "";
   if (!health.ready) return "服务未就绪";
-  if (health.image !== "offline") return "外部配图";
+  if (health.image_origin === "provider") return "外部配图";
   if (health.model === "offline") return "离线模式";
   return engineName(health.model, "text");
 }
@@ -59,6 +69,7 @@ export default function Product({ user }: { user: User }) {
   const [streamInfo, setStreamInfo] = useState("");
   const [delta, setDelta] = useState("");
   const [liveNode, setLiveNode] = useState("");
+  const [settings, setSettings] = useState(blankSettings);
   const [brief, setBrief] = useState("");
   const selected = useRef(false);
   const listSerial = useRef(0);
@@ -66,7 +77,7 @@ export default function Product({ user }: { user: User }) {
   const writing = useRef(false);
   const retry = useRef({ body: "", id: "" });
   const running = article?.status === "queued" || article?.status === "running";
-  const offline = health?.model === "offline" && health.image === "offline";
+  const offline = health?.production === false && health.model === "offline" && health.image === "offline";
 
   /** 拉取健康探针。无参数，返回 Promise<void>，失败保存为可重试状态。 */
   async function loadHealth() {
@@ -118,7 +129,8 @@ export default function Product({ user }: { user: User }) {
     setDelta("");
     setLiveNode("");
     setStreamInfo("");
-    if (!article || !running) return;
+    if (!article || !running || busy) return;
+    const live = article.stream_mode === "live";
     const path = "/api/articles/" + article.id;
     const version = article.version;
     let closed = false;
@@ -127,12 +139,14 @@ export default function Product({ user }: { user: User }) {
     let source: EventSource | undefined;
     let timer = 0;
     let polling = false;
+    let reconnect = 0;
 
     /** 释放连接与补偿轮询。无参数、返回值或异常。 */
     function stop() {
       closed = true;
       source?.close();
       window.clearTimeout(timer);
+      window.clearTimeout(reconnect);
     }
 
     /** 以持久化详情判定终态，防止恢复同一版时旧失败事件截断新任务。无参数，返回 Promise<void>，无外抛异常。 */
@@ -141,7 +155,7 @@ export default function Product({ user }: { user: User }) {
       polling = true;
       try {
         const saved = await api<Article>(path);
-        if (closed) return;
+        if (closed || writing.current) return;
         if (saved.version !== version || ["completed", "failed"].includes(saved.status)) {
           stop();
           setArticle(saved);
@@ -162,17 +176,36 @@ export default function Product({ user }: { user: User }) {
 
     /** 处理同一稿件的增量。参数 event 为 SSE 消息事件，无返回值，解析错误切换到读回。 */
     function receive(event: MessageEvent<string>) {
-      if (closed) return;
+      if (closed || writing.current) return;
       try {
         const record = JSON.parse(event.data) as StudioEvent;
-        if (record.seq <= cursor || record.version !== version) return;
+        if (!Number.isSafeInteger(record.seq) || record.seq <= cursor || record.version !== version) return;
         cursor = record.seq;
         setLiveNode(record.node);
         if (record.type === "text") {
-          text += record.message;
-          setDelta(text);
+          // 仅把供应商的真实增量放进临时正文。离线成稿的投影直接回读持久化结果。
+          if (live && record.source === "live") {
+            text += record.message;
+            setDelta(text);
+            setStreamInfo("正在接收模型正文…");
+          } else if (record.source === "snapshot") {
+            void reconcile();
+          }
+        } else if (record.type === "reset") {
+          text = "";
+          setDelta("");
+          setStreamInfo(record.message);
         } else if (record.type === "done" || record.type === "failed") {
-          void reconcile();
+          text = "";
+          setDelta("");
+          // 终态带有已落库稿件，先停止接收旧流。缺快照时保留补偿查询直到拿到有效详情。
+          const final = record.article;
+          if (final && path === "/api/articles/" + final.id && final.version === version &&
+            (final.status === "completed" || final.status === "failed")) {
+            stop();
+            setArticle(final);
+            void loadList(0);
+          } else void reconcile();
         } else {
           setStreamInfo(record.message);
         }
@@ -186,20 +219,31 @@ export default function Product({ user }: { user: User }) {
       if (!closed) {
         setStreamInfo("事件流中断，正在核对最新稿件…");
         void reconcile();
+        // 网络层拒绝建立连接时浏览器可能不会自动重连，显式从最后成功解析的序号继续。
+        if (!source || source.readyState === EventSource.CLOSED) {
+          window.clearTimeout(reconnect);
+          reconnect = window.setTimeout(connect, 4000);
+        }
+      }
+    }
+
+    /** 建立同源事件流。无参数，返回空值，连接异常转为重新核对。 */
+    function connect() {
+      if (closed) return;
+      try {
+        source = new EventSource(path + "/events?after=" + cursor);
+        source.onmessage = receive;
+        source.onerror = interrupted;
+      } catch {
+        interrupted();
       }
     }
 
     timer = window.setTimeout(reconcile, 3500);
-    try {
-      source = new EventSource(path + "/events?after=0");
-      source.onmessage = receive;
-      source.onerror = interrupted;
-    } catch {
-      interrupted();
-    }
+    connect();
     return stop;
   }
-  useEffect(subscribe, [article?.id, article?.version, running, cycle]);
+  useEffect(subscribe, [article?.id, article?.version, running, cycle, busy]);
 
   /** 清除上一个操作的反馈。无参数、返回值或异常。 */
   function clearNotice() {
@@ -209,9 +253,11 @@ export default function Product({ user }: { user: User }) {
 
   /** 访问一级菜单。参数 next 为 Page 页名，返回空，无异常。 */
   function visit(next: Page) {
+    if (writing.current) return;
     clearNotice();
     setPage(next);
     if (!allowed) return;
+    if (next === "创作台" && article) void openArticle(article.id);
     if (next === "稿件库") void loadList(offset);
     if (next === "服务状态") void loadHealth();
   }
@@ -228,7 +274,7 @@ export default function Product({ user }: { user: User }) {
       const saved = await api<Article>("/api/articles/" + id);
       setArticle(saved);
       setCycle(cycle + 1);
-      visit("创作台");
+      setPage("创作台");
       window.scrollTo(0, 0);
     } catch (reason) {
       setError(explain(reason));
@@ -244,8 +290,12 @@ export default function Product({ user }: { user: User }) {
     else void loadList(0);
   }
 
-  /** 清空选稿，保留尚未提交的简报。无参数、返回值或异常。 */
+  /** 初始化新稿。无参数、返回值或异常，正式商品资料只在主动沿用时复制。 */
   function newDraft() {
+    // 只有完全离线的样本工作区可带入当前演示商品，正式新稿不能隐式沿用上一份商品资料。
+    if (offline && article?.demo && !brief.trim()) {
+      setSettings({ ...blankSettings, product_id: article.product_id, product_name: article.product_name || "" });
+    } else if (!brief.trim()) setSettings(blankSettings);
     selected.current = true;
     setArticle(undefined);
     setMessage("");
@@ -303,7 +353,7 @@ export default function Product({ user }: { user: User }) {
       setArticle(saved);
       setPage("创作台");
       setCycle(cycle + 1);
-      if (!action || action === "rewrite" || action === "resume") requestAnimationFrame(revealResult);
+      if (!action || action === "rewrite" || action === "resume" || action === "rollback") requestAnimationFrame(revealResult);
       if (action === "adopt") setMessage("已送至素材库待审，可在配图下查看素材编号。");
       if (action === "settle") setMessage("已登记核账凭证。");
       if (!action) setBrief("");
@@ -328,7 +378,13 @@ export default function Product({ user }: { user: User }) {
 
   /** 将原稿简报放回编辑区。无参数、返回值或异常。 */
   function reuse() {
-    if (article) setBrief(article.brief);
+    if (!article || (article.demo && health?.production !== false)) return;
+    setBrief(article.brief);
+    setSettings({
+      product_id: article.product_id, product_name: article.product_name || "", product_details: article.product_details || "",
+      image_brief: article.image_brief || "", purpose: article.purpose || "guide", tone: article.tone,
+      count: String(article.image_count), complexity: article.complexity,
+    });
     document.getElementById("studio-brief")?.focus();
   }
 
@@ -340,7 +396,7 @@ export default function Product({ user }: { user: User }) {
           : page === "稿件库" ? "按创建时间查看本店稿件，回到任一版本的创作记录。" : "检查当前的创作引擎、任务恢复与服务保护状态。"}</p></div>
         <div className="actions">
           {page === "创作台" && <button onClick={refresh} disabled={!!busy}><RefreshCw />刷新稿件</button>}
-          {page !== "服务状态" && writable && <button onClick={newDraft} disabled={!!busy}><FilePlus2 />新建稿件</button>}
+          {page !== "服务状态" && writable && <button onClick={newDraft} disabled={!!busy || loading}><FilePlus2 />新建稿件</button>}
           {page === "服务状态" && <button onClick={loadHealth}><RefreshCw />重新检测</button>}
         </div>
       </div>
@@ -351,8 +407,8 @@ export default function Product({ user }: { user: User }) {
       </div>}
       {listError && page !== "服务状态" && <div className="notice warning" role="alert">稿件库读取失败 · {listError}</div>}
       {page === "创作台" && <div className={writable ? "studio-layout" : "studio-review"}>
-        {writable && <BriefForm {...{ brief, setBrief, offline, busy, write, reuse, health }} hasArticle={!!article} />}
-        {article ? <StudioPaper key={article.id + ":" + article.version} admin={user.role === "admin"} {...{ article, busy, writable, write, refresh }}
+        {writable && <BriefForm {...{ brief, setBrief, offline, busy, write, reuse, health, settings, setSettings }} hasArticle={!!article && (!article.demo || health?.production === false)} />}
+        {article ? <StudioPaper key={article.id + ":" + article.version} production={health?.production} admin={user.role === "admin"} {...{ article, busy, writable, write, refresh }}
           liveNode={running ? liveNode : ""} delta={running ? delta : ""} streamInfo={running ? streamInfo : ""} />
           : loading ? <div className="loading">正在读取稿件…</div> : <BlankPaper brief={brief} />}
       </div>}
@@ -364,11 +420,27 @@ export default function Product({ user }: { user: User }) {
 
 type BriefProps = {
   brief: string; setBrief: (text: string) => void; offline: boolean; busy: string; write: Write;
+  settings: Settings; setSettings: (value: Settings) => void;
   reuse: () => void; hasArticle: boolean; health?: Health;
 };
 
 /** 配置创作条件。参数 props 为 BriefProps 简报与提交操作，返回表单元素，无外抛异常。 */
-function BriefForm({ brief, setBrief, offline, busy, write, reuse, hasArticle, health }: BriefProps) {
+function BriefForm({ brief, setBrief, offline, busy, write, reuse, hasArticle, health, settings, setSettings }: BriefProps) {
+  const name = settings.product_name.trim() || "这款商品";
+  const hasImages = Number(settings.count) > 0;
+  const disallowed = health?.production && (health.model === "offline" || (hasImages && health.image_origin !== "provider"));
+  const canSubmit = health?.ready && health.production !== undefined && !disallowed &&
+    settings.product_id.trim() && (!health.production || settings.product_name.trim()) && brief.trim().length >= 2;
+  /** 更新商品参数。参数 event 为输入、选择或多行文本事件，返回空，无异常。 */
+  function configure(event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) {
+    const { name: key, value } = event.currentTarget;
+    setSettings({ ...settings, [key]: value });
+  }
+  /** 仅显式选择离线示例时填入演练商品。无参数、返回值或异常。 */
+  function example() {
+    setSettings({ ...blankSettings, product_id: "TRAVEL-01", product_name: "远行服务包" });
+    setBrief("为第一次出行的客户写一篇远行服务包使用指南");
+  }
   /** 读取编辑区。参数 event 为文本框修改事件，返回空，无异常。 */
   function edit(event: ChangeEvent<HTMLTextAreaElement>) {
     setBrief(event.target.value);
@@ -380,50 +452,67 @@ function BriefForm({ brief, setBrief, offline, busy, write, reuse, hasArticle, h
   /** 从原生表单组装参数。参数 event 为表单提交事件，无返回值，异常由写入函数处理。 */
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canSubmit) return;
     const form = new FormData(event.currentTarget);
     void write("", {
-      brief: brief.trim(), product_id: "TRAVEL-01", tone: form.get("tone"),
-      image_count: Number(form.get("count")), complexity: form.get("complexity") ?? "auto",
-      simulate_failure: offline && form.has("failure"),
+      brief: brief.trim(), product_id: settings.product_id.trim(), tone: settings.tone,
+      product_name: settings.product_name.trim() || undefined, product_details: settings.product_details.trim(),
+      purpose: settings.purpose, image_brief: hasImages ? settings.image_brief.trim() : "",
+      image_count: Number(settings.count), complexity: singleModel(health?.model) ? "auto" : settings.complexity,
+      simulate_failure: offline && hasImages && form.has("failure"),
     }, form.has("wait"));
   }
   return <form className="panel studio-settings" onSubmit={create}>
     <div className="panel-head"><h2><SlidersHorizontal />创作设置</h2>
       {hasArticle && <button type="button" className="link" disabled={!!busy} onClick={reuse}>沿用简报</button>}</div>
     <fieldset disabled={!!busy} className="studio-fields">
-      <div className="studio-product"><span><BookOpen size={20} /></span><div><strong>远行服务包</strong><small className="mono">TRAVEL-01</small></div></div>
+      <div className="studio-pair">
+        <label className="field">商品编号<input name="product_id" maxLength={64} required pattern="[A-Za-z0-9_\-]{1,64}" title="仅限英文字母、数字、下划线和连字符" placeholder="输入商品编号" value={settings.product_id} onChange={configure} /></label>
+        <label className="field">商品名称<input name="product_name" maxLength={100} required={health?.production} placeholder={health?.production ? "输入商品名称" : "选填"} value={settings.product_name} onChange={configure} /></label>
+      </div>
+      <label className="field">内容用途<select name="purpose" value={settings.purpose} onChange={configure}>
+        <option value="guide">使用指南</option><option value="detail">商品详情</option><option value="promo">推广文案</option>
+      </select></label>
+      <details className="studio-material"><summary><BookOpen size={15} /> 商品资料与配图要求</summary>
+        <label className="field">商品资料<textarea name="product_details" value={settings.product_details} onChange={configure} maxLength={1500} placeholder="填写经过核实的功能、规格与使用条件" /></label>
+        {hasImages && <label className="field">配图要求<textarea name="image_brief" maxLength={500} value={settings.image_brief} onChange={configure} placeholder="主体、构图与使用场景" /></label>}
+      </details>
       <div className="field">
         <label htmlFor="studio-brief" className="between">创作简报<small>{brief.length} / 800</small></label>
         <textarea id="studio-brief" rows={5} minLength={2} maxLength={800} required value={brief}
           placeholder="写下目标读者、主题与想传达的重点…" onChange={edit} />
         <div className="row studio-prompts">
-          <button type="button" value={suggestions[0]} onClick={suggest}>新手指南</button>
-          <button type="button" value={suggestions[1]} onClick={suggest}>准备清单</button>
-          <button type="button" value={suggestions[2]} onClick={suggest}>常见问答</button>
+          <button type="button" value={"为第一次使用的客户写一篇" + name + "的操作指南"} onClick={suggest}>新手指南</button>
+          <button type="button" value={"介绍" + name + "的准备流程，按时间顺序列清单"} onClick={suggest}>准备清单</button>
+          <button type="button" value={"整理新客户最关心的" + name + "常见问题"} onClick={suggest}>常见问答</button>
         </div>
       </div>
       <fieldset className="studio-tones"><legend>写作语气</legend>
-        <label><input type="radio" name="tone" value="实用" defaultChecked />实用</label>
-        <label><input type="radio" name="tone" value="温暖" />温暖</label>
-        <label><input type="radio" name="tone" value="专业" />专业</label>
-        <label><input type="radio" name="tone" value="轻松" />轻松</label>
+        <label><input type="radio" name="tone" value="实用" checked={settings.tone === "实用"} onChange={configure} />实用</label>
+        <label><input type="radio" name="tone" value="温暖" checked={settings.tone === "温暖"} onChange={configure} />温暖</label>
+        <label><input type="radio" name="tone" value="专业" checked={settings.tone === "专业"} onChange={configure} />专业</label>
+        <label><input type="radio" name="tone" value="轻松" checked={settings.tone === "轻松"} onChange={configure} />轻松</label>
       </fieldset>
       <div className="studio-pair">
-        <label className="field">配图数量<select name="count" defaultValue="3">
+        <label className="field">配图数量<select name="count" value={settings.count} onChange={configure}>
+          <option value="0">纯文字</option>
           <option value="1">1 张</option><option value="2">2 张</option><option value="3">3 张</option>
           <option value="4">4 张</option><option value="5">5 张</option><option value="6">6 张</option>
         </select></label>
-        <label className="field">模型路由{singleModel(health?.model) ? <input readOnly value="按部署模型" /> : <select name="complexity">
+        <label className="field">模型路由{singleModel(health?.model) ? <input readOnly value="按部署模型" /> : <select name="complexity" value={settings.complexity} onChange={configure}>
           <option value="auto">自动判断</option><option value="simple">简单任务</option><option value="complex">复杂任务</option>
         </select>}</label>
       </div>
       <details><summary>生成选项</summary>
         <label className="check"><input type="checkbox" name="wait" />等待完整结果（非流式）</label>
-        {offline && <label className="check"><input type="checkbox" name="failure" />模拟配图失败</label>}
+        {offline && <button type="button" className="link" onClick={example}>填入演示商品</button>}
+        {offline && hasImages && <label className="check"><input type="checkbox" name="failure" />模拟配图失败</label>}
       </details>
       <div className="studio-submit">
-        <button className="primary wide" disabled={brief.trim().length < 2}><Sparkles />开始创作</button>
-        {health && <small>文字 {engineName(health.model, "text")} · 配图 {engineName(health.image, "image")} · 检查点 {health.checkpoint}</small>}
+        {!health?.ready && <p className="notice warning" role="status">创作引擎尚未就绪，请在服务状态中重新检测。</p>}
+        {disallowed && <p className="notice warning">生产稿件需配置文字模型和所选配图服务。无需配图时可选择纯文字。</p>}
+        <button className="primary wide" disabled={!canSubmit}><Sparkles />开始创作</button>
+        {health && <small>文字 {engineName(health.model, "text")} · {health.stream_mode === "live" ? "实时增量" : "成稿展示"} · {hasImages ? engineName(health.image, "image") : "纯文字"} · 检查点 {health.checkpoint}</small>}
       </div>
     </fieldset>
   </form>;
@@ -479,20 +568,20 @@ function Archive({ library, offset, busy, loading, loadList, openArticle }: Arch
   const cards = [];
   for (const item of library?.items ?? []) {
     if (state && item.status !== state) continue;
-    if (!(item.title + item.brief + item.request_id).toLowerCase().includes(term.trim().toLowerCase())) continue;
+    if (!([item.title, item.brief, item.request_id, item.product_id, item.product_name].join(" ")).toLowerCase().includes(term.trim().toLowerCase())) continue;
     cards.push(<button key={item.id} className="studio-card" value={item.id} onClick={open} disabled={!!busy}>
       <div className="studio-thumb">{item.images[0] ? <img loading="lazy" src={item.images[0].url} alt={item.images[0].caption} /> : <Feather />}</div>
       <div className="studio-caption">
         <div className="between"><Status status={item.status} /><small>V{item.version} · {item.images.length} 张图</small></div>
         <strong>{item.title || item.brief}</strong>
-        <small>{formatTime(item.created_at)} · {item.tone}</small>
+        <small>{item.product_id} · {formatTime(item.created_at)} · {item.tone}</small>
       </div>
     </button>);
   }
   return <section className="panel">
     <div className="panel-head"><h2>全部稿件 {library && "· " + library.total}</h2>
       <div className="actions">
-        <div className="search"><Search /><input name="term" aria-label="搜索本页稿件" value={term} onChange={filter} placeholder="本页标题、简报、请求号" /></div>
+        <div className="search"><Search /><input name="term" aria-label="搜索本页稿件" value={term} onChange={filter} placeholder="本页商品、标题、简报、请求号" /></div>
         <select aria-label="本页稿件状态" value={state} onChange={filter}><option value="">本页全部状态</option>
           <option value="completed">已完成</option><option value="running">生成中</option><option value="queued">排队中</option><option value="failed">已失败</option></select>
         <button onClick={turn} value={offset} disabled={loading}><RefreshCw />刷新</button>
@@ -518,6 +607,10 @@ function Probe({ health, error }: { health?: Health; error: string }) {
     <section className="panel"><div className="panel-head"><h2><Layers />引擎配置</h2>
       <span className={health.ready ? "badge success" : "badge warning"}>{health.ready ? <Check /> : <CircleAlert />}{health.ready ? "就绪" : "未就绪"}</span></div>
       <dl className="kv"><dt>文字模型</dt><dd>{engineName(health.model, "text")}</dd><dt>配图引擎</dt><dd>{engineName(health.image, "image")}</dd>
+        <dt>运行环境</dt><dd>{health.production ? "生产" : "非生产"}</dd>
+        <dt>正文输出</dt><dd>{health.stream_mode === "live" ? "模型实时增量" : "成稿展示"}</dd>
+        <dt>图片来源</dt><dd>{health.image_origin === "provider" ? "外部服务" : health.image_origin === "local" ? "本地绘制" : "未报告"}</dd>
+        {health.models && <><dt>简单任务</dt><dd>{health.models.simple}</dd><dt>复杂任务</dt><dd>{health.models.complex}</dd><dt>生图模型</dt><dd>{health.models.image || "未配置"}</dd></>}
         <dt>检查点</dt><dd>{health.checkpoint}</dd><dt>配图并发上限</dt><dd>{health.parallelism}</dd></dl>
     </section>
     <section className="panel"><div className="panel-head"><h2><Activity />熔断状态</h2></div>

@@ -15,14 +15,15 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from . import studio_adapters as adapters
+from . import studio_adapters as adapters, studio_stream
 from .core import Account, Actor, SessionLocal, URL, audit
 from .studio_adapters import ProviderError, Receipt, Result, circuits
-from .studio_store import Article, Call, Draft, Event, Illustration, event, fields, uid
+from .studio_store import Article, Call, Draft, Event, Illustration, event, fields, needs_ack, uid
 
 log = logging.getLogger("atlas.studio")
 LEASE_SECONDS = 90
@@ -125,18 +126,30 @@ class Job:
                 return {"position": position}
             return None
 
+    def live_delta(self, key: str, fragment: str, elapsed: int) -> None:
+        """保存模型增量。key 为调用号 str，fragment 为安全正文 str，elapsed 为累计毫秒 int，返回 None，失去租约或调用权抛 LeaseLost。"""
+        with SessionLocal.begin() as session:
+            row = self.own(session)
+            call = session.scalar(select(Call).where(
+                Call.shop_id == row.shop_id, Call.article_id == row.id, Call.version == row.version,
+                Call.node == "writing", Call.request_id == key, Call.status == "running"))
+            if call is None:
+                raise LeaseLost
+            if call.first_token_ms is None:
+                call.first_token_ms = elapsed
+            event(session, row, "text", fragment, "writing", source="live")
+
     def text_events(self) -> None:
-        """投影已通过校验的正文分片；无参数，返回 None，重复投影会跳过，丢租抛 LeaseLost。"""
+        """兼容非流式服务的完整终稿事件；无参数，返回 None，重复投影会跳过，丢租抛 LeaseLost。"""
         with SessionLocal.begin() as session:
             row = self.own(session)
             if not row.body or session.scalar(select(Event.seq).where(
                 Event.shop_id == row.shop_id, Event.article_id == row.id,
-                Event.version == row.version, Event.type == "text",
+                Event.version == row.version, Event.cycle == row.cycle, Event.type == "text",
             ).limit(1)):
                 return
-            # 先完成整个 JSON 及隐私校验，避免把半截受限内容发给浏览器。
-            for start in range(0, len(row.body), 48):
-                event(session, row, "text", row.body[start:start + 48], "writing")
+            # 非流式来源只发送一条终稿事件，不把完整文本切片模拟模型增量。
+            event(session, row, "text", row.body, "writing", source="snapshot")
 
     def finish(self, status: str, reason: str = "") -> None:
         """提交终态和同事务审计；status、reason 为状态及安全原因 str，返回 None，租约失效抛 LeaseLost。"""
@@ -164,6 +177,8 @@ def interrupt_calls(session: Session, row: Article) -> None:
     for call in session.scalars(select(Call).where(
         Call.article_id == row.id, Call.shop_id == row.shop_id, Call.version == row.version, Call.status == "running"
     )):
+        if call.first_token_ms is not None:
+            event(session, row, "reset", "上次生成中断，预览已撤回", "writing")
         call.status = "interrupted"
         call.error = "执行中断，未收到完整回执"
         if call.mode == "offline":
@@ -186,6 +201,16 @@ def claim() -> Job | None:
         if row is None:
             return None
         interrupt_calls(session, row)
+        # 已记账的失败与任务终态之间存在崩溃窗口，旧租约接管也必须执行费用保护。
+        session.flush()
+        failed = session.scalars(select(Call).where(
+            Call.article_id == row.id, Call.shop_id == row.shop_id, Call.version == row.version,
+            Call.status.in_(("failed", "interrupted"))))
+        if any(needs_ack(call) or call.billing == "pending" for call in failed):
+            row.status, row.lease, row.lease_until = "failed", "", 0
+            row.error = "上次调用费用待核对或确认，请查看账本"
+            event(session, row, "failed", row.error)
+            return None
         user = session.scalar(select(Account).where(Account.id == row.author, Account.shop_id == row.shop_id,
                                                      Account.enabled.is_(True), Account.role.in_(("operator", "admin"))))
         if not user:
@@ -195,9 +220,16 @@ def claim() -> Job | None:
             return None
         me = Actor(user.id, user.role, user.shop_id, user.name)
         context = fields(row, "brief tone complexity image_count product_id instruction topic title body "
-                              "simulate_failure model_mode image_mode")
-        previous = session.get(Draft, (row.shop_id, row.id, row.version - 1))
+                              "simulate_failure model_mode image_mode product_name product_details "
+                              "image_brief purpose from_version from_node demo")
+        previous = session.get(Draft, (row.shop_id, row.id, row.from_version or row.version - 1))
         context["previous"] = previous.body if previous else ""
+        try:
+            adapters.preflight(row.model_mode, row.image_mode, context)
+        except ProviderError as exc:
+            row.status, row.lease, row.lease_until, row.error = "failed", "", 0, str(exc)
+            event(session, row, "failed", row.error)
+            return None
         event(session, row, "start", "已取得执行权，核对检查点", "workflow")
         return Job(row.id, row.version, row.lease, me, row.request_id, context)
 
@@ -224,7 +256,10 @@ class MetricsContext:
             attempts = session.scalar(select(func.count()).select_from(Call).where(*match))
             key = uid()
             price = "offline-v1" if self.mode == "offline" else os.getenv("STUDIO_PRICING_VERSION", "provider-receipt")
-            session.add(Call(request_id=key, article_id=row.id, shop_id=row.shop_id, version=row.version,
+            reason = adapters.tier_for(self.node, self.job.context)[1]
+            if self.mode in ("cli", "appkey"):
+                reason += "，共享通道使用单一模型"
+            session.add(Call(request_id=key, routing_reason=reason, article_id=row.id, shop_id=row.shop_id, version=row.version,
                              node=self.node, position=self.position, model=self.model, mode=self.mode,
                              attempt=attempts + 1, pricing_version=price))
             return key
@@ -249,9 +284,12 @@ class MetricsContext:
             log.info("studio request_id=%s call_id=%s version=%d node=%s position=%d status=%s ms=%d billing=%s",
                      self.job.root, key, row.version, self.node, self.position, call.status, elapsed, call.billing)
             if error:
+                if call.first_token_ms is not None:
+                    event(session, row, "reset", "生成未完成，预览已撤回", "writing")
                 return {}
             if self.node == "images":
                 session.add(Illustration(shop_id=row.shop_id, article_id=row.id, version=row.version,
+                                         origin="local" if self.mode == "offline" else "provider",
                                          position=self.position, caption=self.caption, png=result.data))
                 event(session, row, "progress", f"第 {self.position} 张配图已保存", "images")
                 return {"position": self.position}
@@ -261,6 +299,7 @@ class MetricsContext:
             else:
                 row.title, row.body = result.data["title"], result.data["body"]
                 session.add(Draft(shop_id=row.shop_id, article_id=row.id, version=row.version, topic=row.topic,
+                                  from_version=row.from_version, from_node=row.from_node,
                                   title=row.title, body=row.body, instruction=row.instruction))
                 event(session, row, "progress", row.title, "writing")
             return result.data
@@ -279,8 +318,12 @@ class MetricsContext:
             start = time.perf_counter()
             error = result = None
             try:
-                result = await asyncio.to_thread(adapters.provide, self.job.me, self.mode, self.node,
-                                                 self.model, key, context, self.position)
+                if self.mode == "stream":
+                    result = await studio_stream.generate(self.node, self.model, key, context, self.job.live_delta)
+                else:
+                    result = await asyncio.to_thread(adapters.provide, self.job.me, self.mode, self.node,
+                                                     self.model, key, context, self.position)
+                result = Result(result.data, adapters.priced(result.receipt, self.model, self.node))
             except ProviderError as exc:
                 error = exc
             except Exception as exc:
@@ -292,7 +335,7 @@ class MetricsContext:
             data = await asyncio.to_thread(self.end, key, elapsed, result, error)
             if not error:
                 return data
-            if not error.retry or error.receipt.billing == "pending" or index == len(RETRY_SECONDS):
+            if not error.retry or error.receipt.billing != "free" or index == len(RETRY_SECONDS):
                 raise error
             delay = RETRY_SECONDS[index]
             await asyncio.to_thread(self.job.progress, self.node, "retry", f"{error}，{delay} 秒后重试")
@@ -315,8 +358,11 @@ class Pipeline:
         mode = context["image_mode"] if position else context["model_mode"]
         caption = ""
         if position:
-            scene = ("晨光中的湖面与帆船", "山间远眺与沿岸森林", "傍晚的归途", "港湾休整", "启程前的海岸", "旅途终点")
-            caption = f"{context['title'][:65]} · {scene[position - 1]}"
+            # 从当前稿件、用途和画面要求抽取对应段落，避免所有品类复用同一套旅行场景。
+            segments = [line.strip() for line in context["body"].splitlines() if line.strip()]
+            scene = segments[(position - 1) % len(segments)] if segments else context["title"]
+            label = context["product_name"] or context["product_id"]
+            caption = f"{label[:38]} · {position} · {scene[:54]}"
             context["caption"] = caption
         model = adapters.route(node, mode, context)
         return await MetricsContext(self.job, node, position, model, mode, caption).execute(context)
@@ -375,7 +421,7 @@ class Pipeline:
         saved = await graph.aget_state(config)
         initial = None
         if not saved.values and not saved.next:
-            # 新版本只继承选题。若检查点介质被更换，业务快照也能安全重建依赖关系。
+            # 版本只继承所选起点之前的依赖，检查点缺失时允许用已提交业务产物重建。
             c = job.context
             stage = "images" if c["body"] else ("writing" if c["topic"] else "topic")
             initial = {"stage": stage, "subject": c["topic"], "headline": c["title"], "content": c["body"]}
@@ -389,7 +435,9 @@ class Pipeline:
 
 async def run_job(job: Job, saver: BaseCheckpointSaver, slots: asyncio.Semaphore) -> None:
     """带续租保护执行任务；job 为 Job，saver 为检查点，slots 为异步信号量；返回 None，关停取消或数据库异常向上传递。"""
-    task = asyncio.create_task(Pipeline(job, slots).run(saver))
+    # 模型事件含商品资料，禁止跟随宿主进程的默认遥测凭据把原始提示或正文外发。
+    with tracing_context(enabled=False):
+        task = asyncio.create_task(Pipeline(job, slots).run(saver))
     try:
         while not task.done():
             done, _ = await asyncio.wait([task], timeout=LEASE_SECONDS / 3)

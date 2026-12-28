@@ -113,7 +113,7 @@
     "/api/audit": {
       "get": {
         "summary": "Events",
-        "description": "按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422。",
+        "description": "按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException。",
         "operationId": "events_api_audit_get",
         "parameters": [
           {
@@ -134,6 +134,22 @@
               "type": "integer",
               "default": 0,
               "title": "Offset"
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Trace Id"
             }
           }
         ],
@@ -156,6 +172,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "summary": "Ready",
+        "description": "接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常。",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/readiness": {
+      "get": {
+        "summary": "Diagnostics",
+        "description": "按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException。",
+        "operationId": "diagnostics_api_admin_readiness_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Diagnostics Api Admin Readiness Get"
                 }
               }
             }
@@ -337,7 +391,7 @@
     "/api/articles/{key}/resume": {
       "post": {
         "summary": "Resume",
-        "description": "恢复失败任务；key 为文章 str，body 为 Revision，wait 为等待 bool，me 为 Actor，返回 dict，无权、冲突或超时抛 HTTPException。",
+        "description": "恢复失败任务；key 为文章 str，body 为 Recovery，wait 为等待 bool，me 为 Actor，返回 dict，无权、冲突或超时抛 HTTPException。",
         "operationId": "resume_api_articles__key__resume_post",
         "parameters": [
           {
@@ -365,7 +419,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Revision"
+                "$ref": "#/components/schemas/Recovery"
               }
             }
           }
@@ -458,6 +512,68 @@
         }
       }
     },
+    "/api/articles/{key}/rollback": {
+      "post": {
+        "summary": "Rollback",
+        "description": "回滚到指定版本节点。key 为文章 str，body 为 Rollback，wait 为同步等待 bool，me 为 Actor，返回文章 dict，权限或版本错误抛 HTTPException。",
+        "operationId": "rollback_api_articles__key__rollback_post",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Wait"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rollback"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rollback Api Articles  Key  Rollback Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/articles/{key}/images/{image_id}": {
       "get": {
         "summary": "Download",
@@ -530,6 +646,48 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response History Api Articles  Key  History Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/articles/{key}/metrics": {
+      "get": {
+        "summary": "Metrics",
+        "description": "按版本和节点统计真实调用。key 为文章 str，me 为 Actor，session 为 Session，返回统计 dict，跨店或无记录抛 404。",
+        "operationId": "metrics_api_articles__key__metrics_get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Metrics Api Articles  Key  Metrics Get"
                 }
               }
             }
@@ -737,7 +895,36 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,64}$",
             "title": "Product Id",
-            "default": "TRAVEL-01"
+            "default": ""
+          },
+          "product_name": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Product Name",
+            "default": ""
+          },
+          "product_details": {
+            "type": "string",
+            "maxLength": 1500,
+            "title": "Product Details",
+            "default": ""
+          },
+          "image_brief": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Image Brief",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "guide",
+              "detail",
+              "promo"
+            ],
+            "title": "Purpose",
+            "default": "guide"
           },
           "tone": {
             "type": "string",
@@ -753,7 +940,7 @@
           "image_count": {
             "type": "integer",
             "maximum": 6.0,
-            "minimum": 1.0,
+            "minimum": 0.0,
             "title": "Image Count",
             "default": 3
           },
@@ -825,13 +1012,21 @@
         "title": "Login",
         "description": "接收账号和秘密字符串，验证失败响应不回显请求体。"
       },
-      "Revision": {
+      "Recovery": {
         "properties": {
           "version": {
             "type": "integer",
             "maximum": 2000000000.0,
             "minimum": 1.0,
             "title": "Version"
+          },
+          "acknowledged_call_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Acknowledged Call Ids"
           }
         },
         "additionalProperties": false,
@@ -839,8 +1034,8 @@
         "required": [
           "version"
         ],
-        "title": "Revision",
-        "description": "要求写入方显式指明当前版本，禁止携带身份和内部状态。"
+        "title": "Recovery",
+        "description": "再次发起可能计费的调用前，要求运营明确承认失败调用的已知成本。"
       },
       "Rewrite": {
         "properties": {
@@ -849,6 +1044,14 @@
             "maximum": 2000000000.0,
             "minimum": 1.0,
             "title": "Version"
+          },
+          "acknowledged_call_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Acknowledged Call Ids"
           },
           "instruction": {
             "type": "string",
@@ -865,6 +1068,54 @@
         ],
         "title": "Rewrite",
         "description": "从写作节点重新执行所需的编辑意见。"
+      },
+      "Rollback": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "maximum": 2000000000.0,
+            "minimum": 1.0,
+            "title": "Version"
+          },
+          "acknowledged_call_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Acknowledged Call Ids"
+          },
+          "source_version": {
+            "type": "integer",
+            "maximum": 2000000000.0,
+            "minimum": 1.0,
+            "title": "Source Version"
+          },
+          "node": {
+            "type": "string",
+            "enum": [
+              "topic",
+              "writing",
+              "images"
+            ],
+            "title": "Node"
+          },
+          "instruction": {
+            "type": "string",
+            "maxLength": 600,
+            "title": "Instruction",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "version",
+          "source_version",
+          "node"
+        ],
+        "title": "Rollback",
+        "description": "选定历史版本和需要重新执行的首个节点，不覆盖旧版本。"
       },
       "Selection": {
         "properties": {

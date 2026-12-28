@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import threading
 
 import httpx
 import pytest
@@ -294,8 +295,9 @@ def test_default_cli_with_local_artwork(client: TestClient, monkeypatch: pytest.
         monkeypatch.delenv(key, raising=False)
     requests: list[int] = []
 
-    def emulate_cli(chat: llm._Chat, model: str, rules: dict, structured: bool, deadline: float) -> dict:
-        """检查 chat（结构化请求）、model（模型名）、rules（工具约束）、structured（布尔）和 deadline（秒），返回原始 dict，契约错误抛 AssertionError。"""
+    def emulate_cli(chat: llm._Chat, model: str, rules: dict, structured: bool, deadline: float,
+                    cancel: threading.Event | None = None) -> dict:
+        """检查 chat（结构化请求）、model（模型名）、rules（工具约束）、structured（布尔）、deadline（秒）和 cancel（可选的线程取消信号），返回原始 dict，契约错误抛 AssertionError。"""
         assert model == "qwen2.5:3b" and structured and not rules and deadline > 0
         assert chat.max_completion_tokens is not None
         requests.append(chat.max_completion_tokens)

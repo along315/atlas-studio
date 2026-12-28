@@ -203,6 +203,7 @@ def test_offline_parallel_limit_and_threading(client: TestClient, monkeypatch: p
     original = adapters.provide
     lock = threading.Lock()
     active = maximum = 0
+    reached = threading.Event()
     threads = set()
 
     def monitor(me: Actor, mode: str, node: str, model: str, request_id: str, context: dict, position: int) -> adapters.Result:
@@ -217,7 +218,11 @@ def test_offline_parallel_limit_and_threading(client: TestClient, monkeypatch: p
             maximum = max(maximum, active)
             threads.add(threading.current_thread().name)
         try:
-            time.sleep(0.07)
+            # 在慢磁盘上，节点登记可能超过 70 毫秒。以真实同时进入的任务数作为同步条件，
+            # 保持原峰值断言。串行实现或工作线程不足仍会在有界等待后失败。
+            if maximum >= flow.PARALLELISM:
+                reached.set()
+            assert reached.wait(15), "配图任务未达到配置的并发上限"
             return original(me, mode, node, model, request_id, context, position)
         finally:
             with lock:

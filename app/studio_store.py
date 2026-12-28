@@ -39,6 +39,11 @@ class Article(Base):
     fingerprint: Mapped[str]
     brief: Mapped[str] = mapped_column(Text)
     product_id: Mapped[str]
+    product_name: Mapped[str] = mapped_column(default="")
+    product_details: Mapped[str] = mapped_column(Text, default="")
+    image_brief: Mapped[str] = mapped_column(Text, default="")
+    purpose: Mapped[str] = mapped_column(default="guide")
+    demo: Mapped[bool] = mapped_column(default=True)
     tone: Mapped[str]
     image_count: Mapped[int]
     complexity: Mapped[str]
@@ -52,6 +57,8 @@ class Article(Base):
     topic: Mapped[str] = mapped_column(default="")
     title: Mapped[str] = mapped_column(default="")
     body: Mapped[str] = mapped_column(Text, default="")
+    from_version: Mapped[int | None]
+    from_node: Mapped[str] = mapped_column(default="")
     instruction: Mapped[str] = mapped_column(default="")
     error: Mapped[str] = mapped_column(default="")
     lease: Mapped[str] = mapped_column(default="")
@@ -70,6 +77,8 @@ class Draft(Base):
     title: Mapped[str]
     topic: Mapped[str]
     body: Mapped[str] = mapped_column(Text)
+    from_version: Mapped[int | None]
+    from_node: Mapped[str] = mapped_column(default="")
     instruction: Mapped[str]
     created_at: Mapped[str] = mapped_column(default=stamp)
 
@@ -87,6 +96,9 @@ class Illustration(Base):
     caption: Mapped[str]
     png: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     asset_id: Mapped[str | None]
+    origin: Mapped[str] = mapped_column(default="legacy")
+    adopted_by: Mapped[str] = mapped_column(default="")
+    adopted_at: Mapped[str] = mapped_column(default="")
     maintainer: Mapped[str] = mapped_column(default="")
     sending: Mapped[str] = mapped_column(default="")
     send_until: Mapped[float] = mapped_column(default=0.0)
@@ -114,6 +126,14 @@ class Call(Base):
     billing: Mapped[str] = mapped_column(default="pending")
     pricing_version: Mapped[str]
     provider_id: Mapped[str] = mapped_column(default="")
+    settlement_reference: Mapped[str] = mapped_column(default="")
+    acknowledged_by: Mapped[str] = mapped_column(default="")
+    acknowledged_at: Mapped[str] = mapped_column(default="")
+    settled_by: Mapped[str] = mapped_column(default="")
+    settled_at: Mapped[str] = mapped_column(default="")
+    original_cents: Mapped[int | None]
+    first_token_ms: Mapped[int | None]
+    routing_reason: Mapped[str] = mapped_column(default="")
     error: Mapped[str] = mapped_column(default="")
     created_at: Mapped[str] = mapped_column(default=stamp)
 
@@ -131,6 +151,7 @@ class Event(Base):
     type: Mapped[str]
     node: Mapped[str]
     message: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(default="snapshot")
     created_at: Mapped[str] = mapped_column(default=stamp)
 
 
@@ -152,11 +173,11 @@ def article_for(session: Session, shop: str, key: str, lock: bool = False) -> Ar
     return row
 
 
-def event(session: Session, row: Article, kind: str, message: str, node: str = "") -> None:
-    """为当前事务追加事件；session 为 Session，row 为 Article，kind、message、node 为类型、可见消息和步骤 str；返回 None，数据库错误随提交抛出。"""
+def event(session: Session, row: Article, kind: str, message: str, node: str = "", source: str = "snapshot") -> None:
+    """为当前事务追加事件；session 为 Session，row 为 Article，kind、message、node、source 为类型、可见消息、步骤和来源 str；返回 None，数据库错误随提交抛出。"""
     row.updated_at = stamp()
     session.add(Event(shop_id=row.shop_id, article_id=row.id, cycle=row.cycle, version=row.version,
-                      type=kind, message=message, node=node or row.node))
+                      type=kind, message=message, node=node or row.node, source=source))
 
 
 def fields(row: object, names: str) -> dict:
@@ -166,11 +187,23 @@ def fields(row: object, names: str) -> dict:
 
 def event_view(row: Event) -> dict:
     """序列化可重放事件；row 为 Event，返回 dict，无额外异常。"""
-    return fields(row, "seq type node message version created_at")
+    return fields(row, "seq type node message version created_at source")
 
 
-def snapshots(session: Session, rows: list[Article]) -> list[dict]:
-    """批量构造当前店的成品；session 为 Session，rows 为同店 Article 列表；返回字典列表，混店抛 ValueError，查询异常向上传递。"""
+def image_view(image: Illustration) -> dict:
+    """投影已鉴权的图片；image 为 Illustration，返回带来源和采用凭证的 dict，无额外异常。"""
+    return {**fields(image, "id position caption asset_id origin adopted_by adopted_at"),
+            "url": f"/api/articles/{image.article_id}/images/{image.id}"}
+
+
+def needs_ack(call: Call) -> bool:
+    """判断失败调用是否已产生需知悉的金额；call 为 Call，返回 bool，无额外异常。"""
+    return (call.status in ("failed", "interrupted") and (call.cost_cents or 0) > 0
+            and call.billing in ("estimated", "confirmed") and not call.settlement_reference and not call.acknowledged_at)
+
+
+def snapshots(session: Session, rows: list[Article], admin: bool = False) -> list[dict]:
+    """批量构造当前店的成品；session 为 Session，rows 为同店 Article 列表，admin 为是否显示核账凭证的 bool；返回字典列表，混店抛 ValueError，查询异常向上传递。"""
     if not rows:
         return []
     shop = rows[0].shop_id
@@ -179,24 +212,36 @@ def snapshots(session: Session, rows: list[Article]) -> list[dict]:
     articles = {}
     for row in rows:
         data = fields(row, "id request_id brief product_id tone image_count complexity version status node instruction "
-                           "topic title body error created_at updated_at model_mode image_mode")
-        articles[row.id] = dict(data, images=[], metrics=[], cost_cents=0, currency="USD", pending_costs=0)
+                           "topic title body error created_at updated_at model_mode image_mode "
+                           "product_name product_details image_brief purpose from_version from_node demo")
+        data["stream_mode"] = "live" if row.model_mode == "stream" else "snapshot"
+        data["image_origin"] = "provider" if row.image_mode == "openai" else "local"
+        articles[row.id] = dict(data, images=[], metrics=[], cost_cents=0, currency="USD", pending_costs=0,
+                                confirmed_cents=0, estimated_cents=0, charge_review_ids=[])
     # 仅按本页的精确版本取图。历史图的二进制列延迟加载，避免列表随图数膨胀。
     keys = [(row.id, row.version) for row in rows]
     images = select(Illustration).where(
         Illustration.shop_id == shop, tuple_(Illustration.article_id, Illustration.version).in_(keys)
     ).order_by(Illustration.position)
     for image in session.scalars(images):
-        articles[image.article_id]["images"].append({
-            **fields(image, "id position caption asset_id"),
-            "url": f"/api/articles/{image.article_id}/images/{image.id}",
-        })
+        data = articles[image.article_id]
+        data["images"].append(image_view(image))
+        if image.origin == "legacy":
+            data["image_origin"] = "legacy"
     calls = select(Call).where(Call.shop_id == shop, Call.article_id.in_(list(articles))).order_by(Call.created_at)
     for call in session.scalars(calls):
         data = articles[call.article_id]
         metric = fields(call, "request_id version node position model mode attempt status "
                               "input_tokens output_tokens elapsed_ms cost_cents billing "
-                              "pricing_version provider_id error created_at")
+                              "pricing_version provider_id error created_at first_token_ms routing_reason "
+                              "original_cents settled_at acknowledged_by acknowledged_at")
+        metric["stream_mode"] = "live" if call.mode == "stream" else "snapshot"
+        if admin:
+            metric.update(fields(call, "settlement_reference settled_by"))
+        if call.billing in ("confirmed", "estimated"):
+            data[call.billing + "_cents"] += call.cost_cents or 0
+        if needs_ack(call) and call.version == data["version"]:
+            data["charge_review_ids"].append(call.request_id)
         metric["usage_known"] = call.input_tokens + call.output_tokens > 0
         data["metrics"].append(metric)
         data["cost_cents"] += call.cost_cents or 0

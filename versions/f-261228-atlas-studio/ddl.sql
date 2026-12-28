@@ -45,6 +45,11 @@ CREATE TABLE studio_articles (
     fingerprint VARCHAR NOT NULL,
     brief TEXT NOT NULL,
     product_id VARCHAR NOT NULL,
+    product_name VARCHAR NOT NULL,
+    product_details TEXT NOT NULL,
+    image_brief TEXT NOT NULL,
+    purpose VARCHAR NOT NULL,
+    demo BOOLEAN NOT NULL,
     tone VARCHAR NOT NULL,
     image_count INTEGER NOT NULL,
     complexity VARCHAR NOT NULL,
@@ -58,6 +63,8 @@ CREATE TABLE studio_articles (
     topic VARCHAR NOT NULL,
     title VARCHAR NOT NULL,
     body TEXT NOT NULL,
+    from_version INTEGER,
+    from_node VARCHAR NOT NULL,
     instruction VARCHAR NOT NULL,
     error VARCHAR NOT NULL,
     lease VARCHAR NOT NULL,
@@ -68,9 +75,9 @@ CREATE TABLE studio_articles (
     UNIQUE (shop_id, request_id)
 );
 
-CREATE INDEX ix_studio_recent ON studio_articles (shop_id, created_at);
-
 CREATE INDEX ix_studio_queue ON studio_articles (status, lease_until, created_at);
+
+CREATE INDEX ix_studio_recent ON studio_articles (shop_id, created_at);
 
 CREATE TABLE studio_drafts (
     shop_id VARCHAR NOT NULL,
@@ -79,6 +86,8 @@ CREATE TABLE studio_drafts (
     title VARCHAR NOT NULL,
     topic VARCHAR NOT NULL,
     body TEXT NOT NULL,
+    from_version INTEGER,
+    from_node VARCHAR NOT NULL,
     instruction VARCHAR NOT NULL,
     created_at VARCHAR NOT NULL,
     PRIMARY KEY (shop_id, article_id, version)
@@ -93,6 +102,9 @@ CREATE TABLE studio_illustrations (
     caption VARCHAR NOT NULL,
     png BYTEA NOT NULL,
     asset_id VARCHAR,
+    origin VARCHAR NOT NULL,
+    adopted_by VARCHAR NOT NULL,
+    adopted_at VARCHAR NOT NULL,
     maintainer VARCHAR NOT NULL,
     sending VARCHAR NOT NULL,
     send_until DOUBLE PRECISION NOT NULL,
@@ -118,6 +130,14 @@ CREATE TABLE studio_calls (
     billing VARCHAR NOT NULL,
     pricing_version VARCHAR NOT NULL,
     provider_id VARCHAR NOT NULL,
+    settlement_reference VARCHAR NOT NULL,
+    acknowledged_by VARCHAR NOT NULL,
+    acknowledged_at VARCHAR NOT NULL,
+    settled_by VARCHAR NOT NULL,
+    settled_at VARCHAR NOT NULL,
+    original_cents INTEGER,
+    first_token_ms INTEGER,
+    routing_reason VARCHAR NOT NULL,
     error VARCHAR NOT NULL,
     created_at VARCHAR NOT NULL,
     PRIMARY KEY (request_id)
@@ -134,6 +154,7 @@ CREATE TABLE studio_events (
     type VARCHAR NOT NULL,
     node VARCHAR NOT NULL,
     message TEXT NOT NULL,
+    source VARCHAR NOT NULL,
     created_at VARCHAR NOT NULL,
     PRIMARY KEY (seq)
 );
